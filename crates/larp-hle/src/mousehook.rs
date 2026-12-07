@@ -332,6 +332,19 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
+pub fn is_title_menu_open() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    unsafe {
+        hud_table(base).is_some_and(|(entries, count)| {
+            hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
+        })
+    }
+}
+
 /// Places the look hook when `LARP_MOUSE_CAMERA=direct` and the image is
 /// build 1.0.2.1 (its hook's prologue matches).
 ///
