@@ -15,6 +15,9 @@
 //!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes.
 //!   With `LARP_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
 //!   zooms and the buttons press what they press in play
+//! - In the title's pause and shop menus, which take a pad only, the mouse moves the
+//!   highlight ([`MenuMouse`]): left click = A, right click = B, middle click = X,
+//!   wheel = up / down
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -3323,6 +3326,77 @@ fn apply_flight_overrides(
     }
 }
 
+const MENU_STEP_Y: f32 = 80.0;
+const MENU_STEP_X: f32 = 200.0;
+const MENU_PRESS_US: u64 = 60_000;
+const MENU_REST_US: u64 = 50_000;
+const MENU_WAITING: usize = 3;
+
+struct MenuMouse {
+    open: bool,
+    swallow: u32,
+    moved: (f32, f32),
+    waiting: Vec<u32>,
+    held: Option<u32>,
+    until: u64,
+}
+
+static MENU_MOUSE: Mutex<MenuMouse> = Mutex::new(MenuMouse::new());
+
+impl MenuMouse {
+    const fn new() -> Self {
+        Self { open: false, swallow: 0, moved: (0.0, 0.0), waiting: Vec::new(), held: None, until: 0 }
+    }
+
+    fn sync(&mut self, open: bool, mb: u32) -> u32 {
+        if open != self.open {
+            *self = Self { open, swallow: mb, ..Self::new() };
+        }
+        self.swallow &= mb;
+        mb & !self.swallow
+    }
+
+    fn motion(&mut self, dx: f32, dy: f32, sens: f32) {
+        self.moved.0 += dx * sens;
+        self.moved.1 += dy * sens;
+        while self.moved.1.abs() >= MENU_STEP_Y {
+            self.step(if self.moved.1 > 0.0 { DOWN } else { UP });
+            self.moved = (0.0, self.moved.1 - MENU_STEP_Y.copysign(self.moved.1));
+        }
+        while self.moved.0.abs() >= MENU_STEP_X {
+            self.step(if self.moved.0 > 0.0 { RIGHT } else { LEFT });
+            self.moved = (self.moved.0 - MENU_STEP_X.copysign(self.moved.0), 0.0);
+        }
+    }
+
+    fn step(&mut self, bit: u32) {
+        if self.waiting.last().is_some_and(|&last| last != bit) {
+            self.waiting.clear();
+        }
+        if self.waiting.len() < MENU_WAITING {
+            self.waiting.push(bit);
+        }
+    }
+
+    fn buttons(&mut self, now: u64, mb: u32) -> u32 {
+        if mb & (MB_LEFT | MB_RIGHT | MB_MIDDLE) != 0 {
+            self.waiting.clear();
+        }
+        if now >= self.until {
+            if self.held.take().is_some() {
+                self.until = now + MENU_REST_US;
+            } else if !self.waiting.is_empty() {
+                self.held = Some(self.waiting.remove(0));
+                self.until = now + MENU_PRESS_US;
+            }
+        }
+        [(MB_LEFT, A), (MB_RIGHT, B), (MB_MIDDLE, X), (MB_X1, LEFT_SHOULDER), (MB_X2, RIGHT_SHOULDER)]
+            .into_iter()
+            .filter(|&(button, _)| mb & button != 0)
+            .fold(self.held.unwrap_or(0), |all, (_, bit)| all | bit)
+    }
+}
+
 /// Of a key axis and a mouse axis, the one pushed further.
 fn stronger(key: f32, mouse: f32) -> f32 {
     if mouse.abs() > key.abs() { mouse } else { key }
@@ -3407,6 +3481,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
     };
 
+    let in_menu = captured && !map_open && crate::mousehook::is_title_menu_open();
+    let menu_mb = MENU_MOUSE.lock().unwrap_or_else(|e| e.into_inner()).sync(in_menu, mb);
+    let mb = if in_menu { 0 } else { menu_mb };
+
     // Where the player sits, read only when a seat feature is on.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
     let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
@@ -3429,7 +3507,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         && !key_held(keys, 0x09); // don't collide with Alt+Tab
     // Puzzle drag (`left_stick_drag` / `right_stick_drag`): while held the
     // mouse places that stick, and it stays where the mouse leaves it.
-    let drag_ok = captured && !map_open;
+    let drag_ok = captured && !map_open && !in_menu;
     let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
     let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
     // The mouse is on a stick now, not the direct camera.
@@ -3447,7 +3525,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    buttons |= wheel_scroll_buttons(wheel, wheel_open, WHEEL_RADIAL_PANELS.load(Ordering::Relaxed));
+    if in_menu {
+        if wheel != 0 {
+            let mut menu = MENU_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+            menu.step(if wheel > 0 { UP } else { DOWN });
+        }
+    } else {
+        buttons |= wheel_scroll_buttons(wheel, wheel_open, WHEEL_RADIAL_PANELS.load(Ordering::Relaxed));
+    }
 
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
@@ -3531,7 +3616,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
     // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
     // holding `right_stick_mouse` (Alt) for minigames it stays here.
-    let (mut rx, mut ry) = if let Some(r) = right_drag {
+    let (mut rx, mut ry) = if in_menu {
+        let mut menu = MENU_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+        menu.motion(dx, dy, look_sensitivity());
+        buttons |= menu.buttons(super::now(), menu_mb);
+        (0.0, 0.0)
+    } else if let Some(r) = right_drag {
         r
     } else if left_drag.is_some() {
         (0.0, 0.0)
@@ -4890,6 +4980,46 @@ mod tests {
             std::path::Path::new("settings.ini"),
         );
         assert_eq!(got, vec![PathBuf::from("controls.ini")]);
+    }
+
+    #[test]
+    fn menu_mouse_steps_the_highlight_one_press_at_a_time() {
+        let mut m = MenuMouse::new();
+        m.sync(true, 0);
+        m.motion(0.0, MENU_STEP_Y * 2.0, 1.0);
+        assert_eq!(m.buttons(0, 0), DOWN);
+        assert_eq!(m.buttons(MENU_PRESS_US - 1, 0), DOWN);
+        // Let go between two steps, or the title sees one long press.
+        assert_eq!(m.buttons(MENU_PRESS_US, 0), 0);
+        assert_eq!(m.buttons(MENU_PRESS_US + MENU_REST_US, 0), DOWN);
+        let end = 2 * MENU_PRESS_US + MENU_REST_US;
+        assert_eq!(m.buttons(end, 0), 0);
+        assert_eq!(m.buttons(end + MENU_REST_US, 0), 0);
+        // A drift down a list never reaches left / right, and a flick is capped.
+        for _ in 0..10 {
+            m.motion(MENU_STEP_X / 4.0, MENU_STEP_Y, 1.0);
+        }
+        assert_eq!(m.waiting, vec![DOWN; MENU_WAITING]);
+        m.motion(0.0, -MENU_STEP_Y, 1.0);
+        assert_eq!(m.waiting, vec![UP]);
+    }
+
+    #[test]
+    fn menu_mouse_clicks_choose_and_go_back_and_do_not_leak_into_play() {
+        let mut m = MenuMouse::new();
+        assert_eq!(m.sync(true, MB_RIGHT), 0);
+        assert_eq!(m.sync(true, 0), 0);
+        let mb = m.sync(true, MB_LEFT);
+        assert_eq!(m.buttons(0, mb), A);
+        assert_eq!(m.sync(false, MB_LEFT), 0);
+        assert_eq!(m.sync(false, MB_LEFT), 0);
+        assert_eq!(m.sync(false, 0), 0);
+        assert_eq!(m.sync(false, MB_LEFT), MB_LEFT);
+        assert_eq!(m.buttons(0, MB_RIGHT), B);
+        m.step(DOWN);
+        m.step(DOWN);
+        assert_eq!(m.buttons(1, MB_LEFT), A);
+        assert!(m.waiting.is_empty());
     }
 
     #[cfg(windows)]
