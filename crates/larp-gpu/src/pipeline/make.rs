@@ -60,6 +60,9 @@ pub(crate) struct Pending {
     /// before the render phases): made and kept, since the world draws it
     /// within seconds ([`created`]).
     world: AtomicBool,
+    /// Queued in [`Queue::later`] and not finished since: counted in
+    /// [`LATER`], which nothing is held for ([`holding_for`]).
+    later: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -102,6 +105,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
+            later: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -123,6 +127,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
+            later: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -658,6 +663,67 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// [`WAITING`] in its two parts: those queued to be made in the background
+/// ([`Queue::later`]), and the rest, which the title is held for.
+static LATER: AtomicU64 = AtomicU64::new(0);
+static HELD_FOR: AtomicU64 = AtomicU64::new(0);
+
+/// How many pipelines the title is held for, at its menu ([`progress`]) and
+/// where it builds its render phases ([`wait_until_all_made`]).
+fn holding_for() -> u64 {
+    HELD_FOR.load(Ordering::Relaxed)
+}
+
+/// `LARP_PIPELINE_EARLY_START=1`: the title is held only for its compute
+/// pipelines and for the graphics pipelines draws of earlier runs asked for;
+/// the rest are made in the background, by [`BACKGROUND_WORKERS`] once the
+/// hold is over. Most of the 84,000 are never drawn with, and one that is
+/// before it is made is made at its first draw ([`ready`]), as ever. Opt-in
+/// (a first run's first minutes hitch for it) until measured on more PCs; a
+/// preload run is there to make every one and has no use for it.
+fn early_start() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_early_start(
+            std::env::var("LARP_PIPELINE_EARLY_START").ok().as_deref(),
+            std::env::var("LARP_PRELOAD").ok().as_deref(),
+        );
+        if on {
+            tracing::info!(
+                "pipelines (LARP_PIPELINE_EARLY_START): the title waits only for compute pipelines and those drawn before, the rest are made in the background"
+            );
+        }
+        on
+    })
+}
+
+/// [`early_start`] for its own value and `LARP_PRELOAD`'s.
+fn parse_early_start(value: Option<&str>, preload: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1") && !preload_asked(preload)
+}
+
+/// Whether a pipeline of these kinds can be left to the background
+/// ([`early_start`]): what a compute pipeline or a bake writes lasts
+/// ([`Pending::lasting`]), and a quad mask variant is listed because a draw
+/// asked for it.
+fn may_be_later(lasting: bool, quad_variant: bool, in_play: bool, drawn_before: impl FnOnce() -> bool) -> bool {
+    !lasting && !quad_variant && !in_play && !drawn_before()
+}
+
+fn goes_later(p: &Pending) -> bool {
+    early_start()
+        && may_be_later(p.lasting(), p.base.is_some(), PHASES_DONE.load(Ordering::Relaxed), || drawn_before(&p.key))
+}
+
+/// The workers that make the background pipelines once the title has its
+/// input: few, as the title needs the processors then.
+const BACKGROUND_WORKERS: usize = 2;
+
+/// Whether worker `worker` makes background pipelines now.
+fn makes_later(worker: usize, holding: bool) -> bool {
+    holding || worker < BACKGROUND_WORKERS
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -1182,7 +1248,7 @@ fn make_here(p: &Pending) {
     super::blobs::in_play(|| p.make());
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
-    finished();
+    finished(p);
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -1618,10 +1684,10 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
     let began = Instant::now();
-    let waiting = WAITING.load(Ordering::Relaxed);
+    let waiting = holding_for();
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    while WAITING.load(Ordering::Relaxed) > 0 {
+    while holding_for() > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
@@ -1629,6 +1695,7 @@ pub fn wait_until_all_made() {
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
+        in_the_background = LATER.load(Ordering::Relaxed),
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
     if keep_world_load() {
@@ -1643,9 +1710,11 @@ pub fn wait_until_all_made() {
 /// Pipelines made of those ever queued (by workers and by title threads).
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
-/// One left the queue made.
-fn finished() {
+/// `p` left the queue made.
+fn finished(p: &Pending) {
     FINISHED.fetch_add(1, Ordering::Relaxed);
+    let part = if p.later.swap(false, Ordering::Relaxed) { &LATER } else { &HELD_FOR };
+    part.fetch_sub(1, Ordering::Relaxed);
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         say_drained();
     }
@@ -1687,7 +1756,7 @@ fn progress() {
                     }
                 }
             }
-            let waiting = WAITING.load(Ordering::Relaxed);
+            let waiting = holding_for();
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
@@ -1711,6 +1780,7 @@ fn progress() {
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                        in_the_background = LATER.load(Ordering::Relaxed),
                         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
                         translating_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[0])),
                         waiting_for_translations_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[1])),
@@ -1883,6 +1953,9 @@ struct Queue {
     /// Of those, the ones the first pipeline is still being made with, and
     /// by which worker: until that worker pops again ([`Queue::done`]).
     compiling: Vec<(usize, usize)>,
+    /// Made when the other lanes are empty, with nothing held for them
+    /// ([`early_start`]).
+    later: VecDeque<Arc<Pending>>,
 }
 
 impl Queue {
@@ -1893,6 +1966,7 @@ impl Queue {
             requested: VecDeque::new(),
             started: BTreeSet::new(),
             compiling: Vec::new(),
+            later: VecDeque::new(),
         }
     }
 
@@ -1919,6 +1993,39 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
+    /// Queues a pipeline nothing is held for; whether it is new to the queue.
+    fn push_later(&mut self, p: &Arc<Pending>) -> bool {
+        if p.queue_state.load(Ordering::Relaxed) >= QUEUED {
+            return false;
+        }
+        p.queue_state.store(QUEUED, Ordering::Relaxed);
+        p.later.store(true, Ordering::Relaxed);
+        self.later.push_back(p.clone());
+        true
+    }
+
+    /// The next pipeline nothing is held for, for worker `worker` to make
+    /// when [`Queue::pop`] has none.
+    fn pop_later(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        // One asked for since is among the requested, or claimed.
+        let p = std::iter::from_fn(|| self.later.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)?;
+        self.making(worker, &p);
+        Some(p)
+    }
+
+    /// Marks `p` as being made by worker `worker`, and its shaders new to
+    /// the queue as being compiled by it ([`Queue::pop_graphics`]).
+    fn making(&mut self, worker: usize, p: &Arc<Pending>) {
+        for key in p.stage_keys() {
+            if self.started.insert(key) {
+                self.compiling.push((worker, key));
+            }
+        }
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.maker.store(worker_id(worker), Ordering::Release);
+    }
+
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
@@ -1933,13 +2040,7 @@ impl Queue {
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
             .or_else(|| self.pop_graphics())?;
-        for key in p.stage_keys() {
-            if self.started.insert(key) {
-                self.compiling.push((worker, key));
-            }
-        }
-        p.queue_state.store(MAKING, Ordering::Relaxed);
-        p.maker.store(worker_id(worker), Ordering::Release);
+        self.making(worker, &p);
         Some(p)
     }
 
@@ -1993,10 +2094,22 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         return;
     }
+    let later = priority == QUEUED && goes_later(p);
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if later {
+        if queue.push_later(p) {
+            let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
+            LATER.fetch_add(1, Ordering::Relaxed);
+            PEAK.fetch_max(waiting, Ordering::Relaxed);
+            // All: only some of the workers make these ([`makes_later`]).
+            AVAILABLE.notify_all();
+        }
+        return;
+    }
     if let Some(new) = queue.push(p, priority) {
         if new {
             let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
+            HELD_FOR.fetch_add(1, Ordering::Relaxed);
             PEAK.fetch_max(waiting, Ordering::Relaxed);
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
@@ -2008,6 +2121,11 @@ fn next(worker: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(p) = queue.pop(worker) {
+            return p;
+        }
+        if makes_later(worker, holding_input())
+            && let Some(p) = queue.pop_later(worker)
+        {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -2188,7 +2306,7 @@ fn workers() -> bool {
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
+                        finished(&p);
                     }
                 });
             if let Err(e) = spawned {
@@ -2692,6 +2810,52 @@ mod tests {
     }
 
     #[test]
+    fn early_start_is_opt_in_and_never_a_preload_run() {
+        for off in [None, Some(""), Some("0"), Some("on")] {
+            assert!(!parse_early_start(off, None), "{off:?}");
+        }
+        assert!(parse_early_start(Some(" 1 "), None));
+        assert!(parse_early_start(Some("1"), Some("0")));
+        assert!(!parse_early_start(Some("1"), Some("1")));
+    }
+
+    #[test]
+    fn only_graphics_pipelines_no_draw_asked_for_are_left_to_the_background() {
+        assert!(may_be_later(false, false, false, || false));
+        assert!(!may_be_later(true, false, false, || false), "lasting (compute, bakes)");
+        assert!(!may_be_later(false, true, false, || false), "quad mask variant");
+        assert!(!may_be_later(false, false, true, || false), "created in play");
+        assert!(!may_be_later(false, false, false, || true), "drawn before");
+    }
+
+    #[test]
+    fn background_pipelines_come_last_and_one_asked_for_is_not_made_twice() {
+        let pending = || Arc::new(Pending::new(Vec::new(), None));
+        let (first, background, asked) = (pending(), pending(), pending());
+        let mut queue = Queue::new();
+        assert!(queue.push_later(&background));
+        assert!(!queue.push_later(&background), "queued already");
+        assert_eq!(queue.push(&background, QUEUED), None, "the title's creation of one queued already");
+        assert!(queue.push_later(&asked));
+        assert_eq!(queue.push(&first, QUEUED), Some(true));
+        // A draw asks for one: ahead of all, and not new (counted already).
+        assert_eq!(queue.push(&asked, REQUESTED), Some(false));
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &asked));
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &first));
+        assert!(queue.pop(0).is_none(), "a background one is not among these");
+        let last = queue.pop_later(1).unwrap();
+        assert!(Arc::ptr_eq(&last, &background));
+        assert_eq!(last.maker.load(Ordering::Relaxed), worker_id(1));
+        assert!(queue.pop_later(1).is_none(), "the one asked for was taken");
+    }
+
+    #[test]
+    fn all_workers_make_background_pipelines_only_while_the_title_is_held() {
+        assert!((0..24).all(|w| makes_later(w, true)));
+        assert_eq!((0..24).filter(|&w| makes_later(w, false)).count(), BACKGROUND_WORKERS);
+    }
+
+    #[test]
     fn preload_runs_only_when_asked_for() {
         assert!(!preload_asked(None));
         // `set LARP_PRELOAD=0 && larp ...` in cmd keeps the space before `&&`.
@@ -2797,6 +2961,28 @@ mod tests {
     fn took(queue: &mut Queue, worker: usize) -> String {
         let p = queue.pop(worker).expect("a pipeline queued");
         p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join("+")
+    }
+
+    /// A background pipeline ([`Queue::pop_later`]) marks its new shaders as
+    /// being compiled as [`Queue::pop`] does: one queued meanwhile that shares
+    /// one is passed over, not compiled a second time by the driver.
+    #[test]
+    fn a_background_pipeline_marks_its_shaders_as_being_compiled() {
+        let [m1, m2] = ["m1", "m2"].map(|n| shader("mesh", n));
+        let [pa, pb, pc] = ["pa", "pb", "pc"].map(|n| shader("pixel", n));
+        let of = |m: &Arc<Shader>, p: &Arc<Shader>| Arc::new(Pending::new(vec![m.clone(), p.clone()], None));
+        let mut queue = Queue::new();
+        let background = of(&m1, &pa);
+        assert!(queue.push_later(&background));
+        assert!(queue.pop(0).is_none());
+        assert!(Arc::ptr_eq(&queue.pop_later(0).unwrap(), &background));
+        let [shares, other] = [of(&m1, &pb), of(&m2, &pc)];
+        queue.push(&shares, QUEUED);
+        queue.push(&other, QUEUED);
+        // m1 is being compiled by worker 0: worker 1 takes the other first.
+        assert_eq!(took(&mut queue, 1), "m2+pc");
+        // Worker 0 made its background one: m1 is compiled.
+        assert_eq!(took(&mut queue, 0), "m1+pb");
     }
 
     #[test]
