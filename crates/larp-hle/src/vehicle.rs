@@ -446,6 +446,14 @@ pub fn is_cinematic_camera_active() -> bool {
     active
 }
 
+/// Whether a camera that is neither the gameplay nor a Cinematic Camera renders: a
+/// scripted one, as of a shop the player drove into.
+pub fn is_scripted_camera_active() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: `BASE` is set only for build 1.0.2.1; all director globals lie in `.data`.
+    base != 0 && in_play(base) && unsafe { cinematic_camera_active_in(base) }.1 == "non_gameplay"
+}
+
 /// # Safety
 /// `map` and `pools` may be any values.
 unsafe fn ecs_slot_ptr_with_size(

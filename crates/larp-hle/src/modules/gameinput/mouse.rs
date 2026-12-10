@@ -3481,10 +3481,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
     };
 
-    let in_menu = captured && !map_open && crate::mousehook::is_title_menu_open();
-    let menu_mb = MENU_MOUSE.lock().unwrap_or_else(|e| e.into_inner()).sync(in_menu, mb);
-    let mb = if in_menu { 0 } else { menu_mb };
-
     // Where the player sits, read only when a seat feature is on.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
     let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
@@ -3492,7 +3488,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         crate::vehicle::Seat::None
     };
-    let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
+    let title_menu = crate::mousehook::is_title_menu_open();
+    let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver && !title_menu;
+    let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    let wheel_menu = driving
+        && (crate::vehicle::is_scripted_camera_active() || (!cinematic && crate::mousehook::look_idle()));
+    let in_menu = captured && !map_open && (title_menu || wheel_menu);
+    let menu_mb = MENU_MOUSE.lock().unwrap_or_else(|e| e.into_inner()).sync(in_menu, mb);
+    let mb = if in_menu { 0 } else { menu_mb };
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
@@ -3517,11 +3520,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         crate::mousehook::clear_motion();
     }
 
-    let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
+        eval_buttons(&cfg, keys, mb, driving && !wheel_menu, cinematic, direct_active)
     };
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
@@ -3556,6 +3558,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut right_trigger,
             &mut left_y,
         );
+        if wheel_menu {
+            left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
+        }
     } else if flying {
         apply_flight_overrides(
             &cfg,
@@ -4980,6 +4985,15 @@ mod tests {
             std::path::Path::new("settings.ini"),
         );
         assert_eq!(got, vec![PathBuf::from("controls.ini")]);
+    }
+
+    #[test]
+    fn ctrl_leans_at_the_wheel_and_goes_back_in_a_menu_there() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        let ctrl = [ks(0xA2)];
+        let press = |wheel_menu: bool| eval_buttons(&b, &ctrl, 0, !wheel_menu, false, false);
+        assert_eq!(press(false), 0);
+        assert_eq!(press(true), B);
     }
 
     #[test]

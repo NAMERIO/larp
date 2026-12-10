@@ -48,6 +48,8 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 /// The camera counts as live while the title asked for it this recently.
 const LIVE_US: u64 = 100_000;
+/// [`look_idle`]'s while: longer than the slow frames of play.
+const IDLE_US: u64 = 400_000;
 /// A second look camera that asks within this time gets the same motion.
 const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
@@ -167,6 +169,13 @@ pub fn camera_live() -> bool {
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
     last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+}
+
+/// Whether the title has not asked the camera where to look for a while ([`IDLE_US`]):
+/// the player does not control it (a menu over the world). False without the hook.
+pub fn look_idle() -> bool {
+    let last = LAST_LOOK_US.load(Ordering::Relaxed);
+    BASE.load(Ordering::Relaxed) != 0 && last != 0 && now_us().saturating_sub(last) >= IDLE_US
 }
 
 /// The motion since the last hand-out; repeated for the second camera that
